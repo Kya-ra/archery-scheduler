@@ -1019,8 +1019,9 @@ def outdoor_layout(
     Placing archers on targets with this layout fixed is far faster than
     solving both at once. Weights approximate solve_schedule's tiers:
     kept allocations, then single-club targets, then same-club triplets,
-    then college defaults. Returns one list of distances per session, or
-    None when no layout is found.
+    then fewer targets, then college defaults. Returns one list of
+    distances per session (None for an unused target), or None when no
+    layout is found.
     """
     forced_sessions = forced_sessions or {}
     distances = outdoor_order(df["_code"], flip)
@@ -1050,19 +1051,21 @@ def outdoor_layout(
                 objective.append(z[(a, s)])
         model.AddExactlyOne(choices)
 
+    # The last rank marks an unused target; spare targets go at the end.
+    ranks = range(len(distances) + 1)
     y = {}
     for s in range(ns):
         capacity = 2 if details[s] == "Single" else 4
         for t in range(targets[s]):
-            for rank in range(len(distances)):
+            for rank in ranks:
                 y[(s, t, rank)] = model.NewBoolVar(f"y_{s}_{t}_{rank}")
-            model.AddExactlyOne(
-                y[(s, t, rank)] for rank in range(len(distances))
-            )
+            model.AddExactlyOne(y[(s, t, rank)] for rank in ranks)
+            # Prefer fewer targets.
+            objective.append(10 * y[(s, t, len(distances))])
             if t > 0:
                 model.Add(
-                    sum(r * y[(s, t - 1, r)] for r in range(len(distances)))
-                    <= sum(r * y[(s, t, r)] for r in range(len(distances)))
+                    sum(r * y[(s, t - 1, r)] for r in ranks)
+                    <= sum(r * y[(s, t, r)] for r in ranks)
                 )
 
         for rank, distance in enumerate(distances):
@@ -1127,8 +1130,11 @@ def outdoor_layout(
     return [
         [
             next(
-                distances[rank] for rank in range(len(distances))
-                if solver.Value(y[(s, t, rank)])
+                (
+                    distances[rank] for rank in range(len(distances))
+                    if solver.Value(y[(s, t, rank)])
+                ),
+                None,
             )
             for t in range(targets[s])
         ]
@@ -1387,6 +1393,7 @@ def solve_schedule(
     club_penalties = []
     campanile_penalties = []
     single_club_targets = []
+    empty_targets = []
     distances = (
         outdoor_order(df["_code"], outdoor_flip) if outdoor_mode else []
     )
@@ -1427,14 +1434,22 @@ def solve_schedule(
                 model.Add(sum(club_members) >= 3 * too_many)
                 club_penalties.append(too_many)
             if outdoor_mode:
-                # Every target is used. Two clubs are preferred, but a
-                # distance bucket may leave no other choice.
-                model.Add(sum(target_vars) >= 1)
+                # A target in use prefers two clubs, but a distance bucket
+                # may leave no other choice. Spare targets stay empty.
+                empty = model.NewBoolVar(f"empty_{s}_{t}")
+                empty_targets.append(empty)
+                model.Add(sum(target_vars) + empty >= 1)
+                model.Add(sum(target_vars) <= len(letters) * (1 - empty))
                 single_club = model.NewBoolVar(f"single_club_{s}_{t}")
                 single_club_targets.append(single_club)
-                model.Add(sum(club_presence.values()) + single_club >= 2)
+                model.Add(
+                    sum(club_presence.values()) + single_club + 2 * empty >= 2
+                )
+                if outdoor_targets:
+                    model.Add(empty == int(outdoor_targets[s][t] is None))
 
-                # One distance per target, in distance order along the line.
+                # One distance per target, in distance order along the
+                # line, with spare targets (rank len(distances)) last.
                 distance_vars = []
                 for rank, distance in enumerate(distances):
                     uses = model.NewBoolVar(f"distance_{s}_{t}_{rank}")
@@ -1449,10 +1464,10 @@ def solve_schedule(
                         for letter in letters
                     ]
                     model.Add(sum(members) <= len(letters) * uses)
-                model.AddExactlyOne(distance_vars)
+                model.AddExactlyOne(distance_vars + [empty])
                 distance_rank = sum(
                     rank * uses for rank, uses in enumerate(distance_vars)
-                )
+                ) + len(distances) * empty
                 if t > 0:
                     model.Add(previous_rank <= distance_rank)
                 previous_rank = distance_rank
@@ -1617,8 +1632,12 @@ def solve_schedule(
     # Hard session preferences are already enforced above.
     # Face compatibility is also enforced by the model constraints.
     # Therefore preservation can only choose among otherwise valid draws.
+    # Outdoor: each empty target scores more than one college default, so
+    # the draw uses as few targets as it can.
+    empty_target_weight = 100_000
     lower_score_bound = (
         10_000_000 * len(club_penalties)
+        + empty_target_weight * len(empty_targets)
         + preference_score_bound
         + 1000 * clustering_score_bound
         + cluster_order_score_bound
@@ -1638,6 +1657,7 @@ def solve_schedule(
     model.Maximize(
         preservation_weight * sum(preservation_score)
         - single_club_weight * sum(single_club_targets)
+        + empty_target_weight * sum(empty_targets)
         + sum(preference_score)
         - 10_000_000 * sum(club_penalties)
         + 1000 * sum(clustering_score)

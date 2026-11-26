@@ -227,6 +227,13 @@ test("outdoor mode ignores the 3s/40 face rules and face overrides", async () =>
   assert.deepEqual(draw.map((row) => row["Target Face"]), ["122", "122"]);
 });
 
+test("outdoor mode leaves spare targets empty at the end", async () => {
+  // Eight archers on ten targets: four distances need four targets.
+  const draw = await solve(outdoorRoster(), { targets: [10], mode: "Outdoor" });
+  const used = [...new Set(draw.map((row) => row.Target))].sort((left, right) => left - right);
+  assert.deepEqual(used, [1, 2, 3, 4]);
+});
+
 test("outdoor flip order puts the longest distance first", async () => {
   const draw = await solve(outdoorRoster(), { targets: [4], mode: "Outdoor", flipOrder: true });
   const distances = distancesByTarget(draw);
