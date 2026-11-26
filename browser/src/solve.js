@@ -1,5 +1,6 @@
 import { parseAllocation } from "./edits.js";
 import {
+  createOutdoorLayoutModel,
   createTargetScheduleModel,
   drawFromTargetSolution,
   modelToLinearProgram,
@@ -79,15 +80,20 @@ const objectiveValue = (model, solution) => Object.entries(model.variables)
   .reduce((sum, [name, data]) => sum + (data.score ?? 0) * Math.round(solution[name] ?? 0), 0);
 
 // The app.py objective is lexicographic: preserved allocations, then
-// same-college triplets, then college defaults and clustering. Solving it in
+// (Outdoor mode) single-college targets, then same-college triplets, then
+// college defaults and clustering. Solving it in
 // stages gives the same optimum as the single weighted objective once the
 // top-tier stage is proven optimal, and finds good draws far faster:
-//   1. preserved allocations and triplets only, locked in as cuts;
+//   1. preserved allocations, single-college targets and triplets only,
+//      locked in as cuts;
 //   2. (cluster mode) everything except the weak threshold indicators;
 //   3. the full objective, seeded with the best draw so far.
 // The best draw under the full app.py objective is returned.
 function solveTiered(highs, schedule, remaining) {
-  const { model, preservedVariables, tripletVariables, clusterVariables, tripletsDominate } = schedule;
+  const {
+    model, preservedVariables, tripletVariables, clusterVariables, tripletsDominate,
+    singleCollegeVariables = [],
+  } = schedule;
   const full = structuredClone(model);
   const rows = rowTerms(model);
   let best = null;
@@ -98,13 +104,19 @@ function solveTiered(highs, schedule, remaining) {
     if (!best || value > best.value) best = { result: stage.result, solution, value };
   };
 
-  if (preservedVariables.length || (tripletsDominate && tripletVariables.length)) {
+  const tripletWeight = tripletsDominate ? 1 : 0;
+  // Outdoor single-college targets are only accepted when unavoidable, so
+  // they always rank above triplets.
+  const singleWeight = tripletWeight * tripletVariables.length + 1;
+  if (preservedVariables.length || tripletWeight * tripletVariables.length
+      || singleWeight * singleCollegeVariables.length) {
     const tier = structuredClone(model);
     for (const variable of Object.values(tier.variables)) variable.score = 0;
-    const tripletWeight = tripletsDominate ? 1 : 0;
     for (const variable of tripletVariables) tier.variables[variable].score = -tripletWeight;
+    for (const variable of singleCollegeVariables) tier.variables[variable].score = -singleWeight;
     for (const variable of preservedVariables) {
-      tier.variables[variable].score = tripletWeight * tripletVariables.length + 1;
+      tier.variables[variable].score = singleWeight * singleCollegeVariables.length
+        + tripletWeight * tripletVariables.length + 1;
     }
     const top = runHighs(highs, tier, remaining() / 3);
     consider(top);
@@ -112,6 +124,11 @@ function solveTiered(highs, schedule, remaining) {
       addCut(full, "tier_preserved", preservedVariables, {
         min: countSet(top.solution, preservedVariables),
       });
+      if (singleCollegeVariables.length && top.result.Status === "Optimal") {
+        addCut(full, "tier_single_college", singleCollegeVariables, {
+          max: countSet(top.solution, singleCollegeVariables),
+        });
+      }
       if (tripletsDominate && top.result.Status === "Optimal") {
         addCut(full, "tier_triplets", tripletVariables, {
           max: countSet(top.solution, tripletVariables),
@@ -137,9 +154,37 @@ function solveTiered(highs, schedule, remaining) {
   };
 }
 
-function runPass(highs, data, preserveExistingHard, remaining) {
+// Outdoor mode solves in two stages: the distance of every target first,
+// then the target model on that layout. If that layout admits no draw (for
+// example after face overrides), the target model chooses the layout itself.
+function solveOutdoor(highs, data, preserveExistingHard, remaining) {
+  try {
+    const layout = createOutdoorLayoutModel({ ...data, preserveExistingHard });
+    const staged = runHighs(highs, layout.model, remaining() / 4);
+    if (staged.solution) {
+      const schedule = createTargetScheduleModel({
+        ...data, preserveExistingHard, outdoorLayout: layout.layoutFrom(staged.solution),
+      });
+      const solved = solveTiered(highs, schedule, remaining);
+      if (solved.solution) return { schedule, ...solved };
+    }
+  } catch {
+    // Fall through to the single-stage model, which reports any error.
+  }
   const schedule = createTargetScheduleModel({ ...data, preserveExistingHard });
-  const { result, solution } = solveTiered(highs, schedule, remaining);
+  return { schedule, ...solveTiered(highs, schedule, remaining) };
+}
+
+function runPass(highs, data, preserveExistingHard, remaining) {
+  let schedule;
+  let result;
+  let solution;
+  if (data.mode === "Outdoor") {
+    ({ schedule, result, solution } = solveOutdoor(highs, data, preserveExistingHard, remaining));
+  } else {
+    schedule = createTargetScheduleModel({ ...data, preserveExistingHard });
+    ({ result, solution } = solveTiered(highs, schedule, remaining));
+  }
   if (!solution) return { schedule, result, draw: null };
   const draw = drawFromTargetSolution({
     solution,
@@ -149,8 +194,10 @@ function runPass(highs, data, preserveExistingHard, remaining) {
     vegasMode: data.vegasMode,
     existingDraw: data.existingDraw,
     faceOverrides: data.faceOverrides,
+    mode: data.mode,
   });
-  validateDraw(draw, data.archers, data.details, data.vegasMode);
+  const outdoor = data.mode === "Outdoor";
+  validateDraw(draw, data.archers, data.details, data.vegasMode, { requireCollegeMix: !outdoor, outdoor });
   return { schedule, result, draw };
 }
 
@@ -159,6 +206,8 @@ function runPass(highs, data, preserveExistingHard, remaining) {
 // previous target. When that is feasible it gives the same draw as the soft
 // preservation objective, which is the fallback when it is not.
 export function solveSchedule(highs, data, now = () => Date.now()) {
+  // Outdoor mode never uses Vegas faces.
+  if (data.mode === "Outdoor") data = { ...data, vegasMode: false };
   const budget = Number(data.config?.solver_time_limit_seconds ?? 60);
   const started = now();
   const remaining = () => budget - (now() - started) / 1000;
@@ -180,7 +229,11 @@ export function solveSchedule(highs, data, now = () => Date.now()) {
   const detail = preserveError ? ` Fixed-target pass: ${preserveError.message}` : "";
   throw new Error(
     "No valid draw found. Review target capacity, face types, "
-    + `session restrictions and target-block requirements.${detail}`,
+    + `session restrictions and target-block requirements.`
+    + (data.mode === "Outdoor"
+      ? " In Outdoor mode each target holds one distance only, so each distance needs its own targets."
+      : "")
+    + detail,
   );
 }
 
@@ -191,6 +244,9 @@ export const statusName = (result) => (result.Status === "Optimal" ? "OPTIMAL" :
 // Tries all changes together, then only 40 -> 3s, then only 3s -> 40, each
 // from the original draw; the first feasible schedule wins.
 export function targetFaceSwaps(highs, { draw, allocations, ...data }) {
+  if (data.mode === "Outdoor") {
+    throw new Error("In Outdoor mode target faces follow the distance (60 for 50mC, 122 otherwise) and cannot be swapped.");
+  }
   const requested = [];
   const seen = new Set();
   for (const allocation of allocations) {

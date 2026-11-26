@@ -12,7 +12,9 @@ import {
   rosterRecord,
   validateImportedRoster,
 } from "./roster.js";
-import { fitTargetCapacity, fullCapacityParityProblem, tooManyTargetsProblem } from "./scheduler.js";
+import {
+  fitTargetCapacity, fullCapacityParityProblem, outdoorFace, tooManyTargetsProblem,
+} from "./scheduler.js";
 import {
   applySessionPreference,
   archerAllocationLabel,
@@ -65,6 +67,10 @@ const elements = {
   runNote: $("#run-note"),
   mode: document.querySelectorAll("input[name='grouping']"),
   vegas: $("#vegas-mode"),
+  vegasNote: $("#vegas-note"),
+  flipOrder: $("#flip-order"),
+  flipOrderRow: $("#flip-order-row"),
+  flipOrderNote: $("#flip-order-note"),
   notice: $("#notice"),
   emptyCanvas: $("#empty-canvas"),
   rosterSection: $("#roster-section"),
@@ -187,6 +193,23 @@ function applyTheme(theme) {
 }
 
 const currentMode = () => [...elements.mode].find((input) => input.checked)?.value ?? "Campanile";
+const outdoorMode = () => currentMode() === "Outdoor";
+// Outdoor mode never uses Vegas faces; the toggle keeps its setting for the
+// other modes.
+const vegasActive = () => elements.vegas.checked && !outdoorMode();
+
+// Vegas is unavailable in Outdoor mode, and the distance order applies only there.
+function syncModeControls() {
+  const outdoor = outdoorMode();
+  elements.vegas.disabled = state.busy || outdoor;
+  elements.vegasNote.textContent = outdoor
+    ? "Not available in Outdoor mode"
+    : "Any position; 0–4 per Double target";
+  elements.flipOrderRow.hidden = !outdoor;
+  elements.flipOrderNote.textContent = elements.flipOrder.checked
+    ? "Longest distance on target 1"
+    : "Shortest distance on target 1";
+}
 const sessionCount = () => Number(elements.sessionCount.value);
 const checkedValue = (inputs) => [...inputs].find((input) => input.checked)?.value;
 
@@ -270,10 +293,10 @@ function renderCapacity() {
     ...archer, _face: state.faceOverrides[archer["Membership Number"]] ?? archer._face,
   }));
   const parity = needed
-    ? fullCapacityParityProblem(effectiveFaces, state.targetCounts, state.details, elements.vegas.checked)
+    ? fullCapacityParityProblem(effectiveFaces, state.targetCounts, state.details, vegasActive() || outdoorMode())
     : null;
   const short = needed > 0 && total < needed;
-  const tooMany = needed && !short ? tooManyTargetsProblem(needed, state.targetCounts) : null;
+  const tooMany = needed && !short ? tooManyTargetsProblem(needed, state.targetCounts, currentMode()) : null;
   const problem = short ? "short" : tooMany ?? parity;
   elements.totalCapacity.classList.toggle("capacity-short", Boolean(problem));
   elements.totalCapacity.textContent = short ? `${total} / ${needed} places` : `${total} places`;
@@ -304,6 +327,7 @@ function setBusy(busy, message = "") {
   if (busy) {
     elements.runNote.textContent = message;
   } else {
+    syncModeControls();
     renderCapacity();
     if (state.draw) {
       renderDuplicateTool();
@@ -345,7 +369,8 @@ const solvePayload = (archers, targets, details, extra = {}, overrides = state.f
   details,
   config: eventConfig,
   mode: currentMode(),
-  vegasMode: elements.vegas.checked,
+  vegasMode: vegasActive(),
+  flipOrder: outdoorMode() && elements.flipOrder.checked,
   existingDraw: state.draw ?? [],
   faceOverrides: indexedOverrides(archers, overrides),
   ...extra,
@@ -520,7 +545,9 @@ function renderRoster() {
     const override = state.faceOverrides[archer["Membership Number"]];
     return {
       ...archer,
-      "Target Face": override ? `${override} (override)` : archer._face,
+      // Outdoor faces follow the distance; overrides apply to the other modes.
+      "Target Face": outdoorMode() ? outdoorFace(archer._code)
+        : override ? `${override} (override)` : archer._face,
       "Head-to-Head Category": archer._code,
     };
   });
@@ -704,7 +731,8 @@ function render() {
 
   const draw = state.draw;
   elements.resultsTitle.textContent = state.solverStatus === "Imported" ? "Copied schedule" : "Schedule generated";
-  elements.resultsSubtitle.textContent = `${currentMode()}${elements.vegas.checked ? " · Vegas faces enabled" : ""}`;
+  elements.resultsSubtitle.textContent = `${currentMode()}${vegasActive() ? " · Vegas faces enabled" : ""}`
+    + (outdoorMode() ? ` · ${elements.flipOrder.checked ? "longest" : "shortest"} distance first` : "");
   elements.status.textContent = state.solverStatus;
   elements.drawCount.textContent = `${draw.length} ALLOCATIONS`;
   const places = state.lastTargets.reduce((sum, count, index) => sum + count * (state.lastDetails[index] === "Single" ? 2 : 4), 0);
@@ -765,7 +793,8 @@ function duplicate(event) {
       destination: Number(elements.duplicateDestination.value),
       lastTargets: state.lastTargets,
       lastDetails: state.lastDetails,
-      vegasMode: elements.vegas.checked,
+      vegasMode: vegasActive(),
+      outdoor: outdoorMode(),
     });
     // The copy keeps the source's face through later regenerations.
     const faceOverrides = setOverride(state.faceOverrides, result.roster, result.duplicate.member, result.duplicate.face);
@@ -803,7 +832,8 @@ function swap(event) {
   if (checkedValue(elements.swapMode) === "archer") {
     perform("Could not apply swap", async () => {
       const [session, target, position] = elements.swapDestination.value.split("|");
-      commit(swapWithDestination(state.draw, member, { session: Number(session), target: Number(target), position }));
+      commit(swapWithDestination(state.draw, member, { session: Number(session), target: Number(target), position },
+        { outdoor: outdoorMode() }));
     });
   } else {
     perform("Could not apply session preference", async () => {
@@ -896,7 +926,15 @@ elements.sessionCount.addEventListener("change", () => {
   settingsChanged();
 });
 elements.vegas.addEventListener("change", settingsChanged);
-elements.mode.forEach((input) => input.addEventListener("change", settingsChanged));
+elements.mode.forEach((input) => input.addEventListener("change", () => {
+  syncModeControls();
+  renderRoster();
+  settingsChanged();
+}));
+elements.flipOrder.addEventListener("change", () => {
+  syncModeControls();
+  settingsChanged();
+});
 elements.generate.addEventListener("click", generate);
 elements.download.addEventListener("click", () => {
   if (state.draw) downloadBlob("shooting_list.csv", shootingListCsv(state.draw), "text/csv;charset=utf-8");
@@ -955,6 +993,7 @@ elements.ianseoDownload.addEventListener("click", () => {
 });
 
 renderSessionConfigs();
+syncModeControls();
 setImportMode("roster");
 applyTheme("dark");
 render();

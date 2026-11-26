@@ -77,8 +77,10 @@
               <label class="mode-option"><input type="radio" name="grouping" value="Campanile" checked data-action /><span class="mode-radio"></span><span><b>Campanile</b><small>At least one non-beginner per target</small></span></label>
               <label class="mode-option"><input type="radio" name="grouping" value="Cluster by class" data-action /><span class="mode-radio"></span><span><b>Cluster by class</b><small>Best effort, gender-neutral class order</small></span></label>
               <label class="mode-option"><input type="radio" name="grouping" value="Standard" data-action /><span class="mode-radio"></span><span><b>Standard</b><small>Neither grouping preference</small></span></label>
+              <label class="mode-option"><input type="radio" name="grouping" value="Outdoor" data-action /><span class="mode-radio"></span><span><b>Outdoor</b><small>One distance per target, in distance order</small></span></label>
             </div>
-            <label class="toggle-row" for="vegas-mode"><span><b>Replace 3s with Vegas</b><small>Any position; 0–4 per Double target</small></span><input id="vegas-mode" type="checkbox" data-action /><span class="toggle-track"></span></label>
+            <label class="toggle-row" id="flip-order-row" for="flip-order" hidden><span><b>Flip distance order</b><small id="flip-order-note">Shortest distance on target 1</small></span><input id="flip-order" type="checkbox" data-action /><span class="toggle-track"></span></label>
+            <label class="toggle-row" id="vegas-row" for="vegas-mode"><span><b>Replace 3s with Vegas</b><small id="vegas-note">Any position; 0–4 per Double target</small></span><input id="vegas-mode" type="checkbox" data-action /><span class="toggle-track"></span></label>
           </section>
 
           <div class="rail-actions">

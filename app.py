@@ -779,7 +779,7 @@ def restore_imported_draw(raw, archers):
         # Preserve a recognised face from the import; otherwise use the
         # face derived by the app's existing roster normalisation.
         imported_face = cell(source, face_col).lower()
-        if imported_face in {"3s", "40", "vegas"}:
+        if imported_face in {"3s", "40", "vegas", "60", "122"}:
             face = "Vegas" if imported_face == "vegas" else imported_face
         else:
             face = archer["_face"]
@@ -971,6 +971,171 @@ def eligible_for_session(row, session_number, cfg):
 
     return False
 
+# Outdoor mode distance buckets, shortest first. Every target holds archers
+# from one bucket only.
+OUTDOOR_BUCKETS = ["30m", "40m", "50m", "50mC", "60m", "70m"]
+
+
+def outdoor_bucket(code):
+    normalized = str(code).strip().upper()
+    if normalized.startswith("BB"):
+        return "30m"
+    if normalized.startswith("BI"):
+        return "40m"
+    if normalized.startswith(("BA", "BG", "BS", "RB")):
+        return "50m"
+    if normalized.startswith("C"):
+        return "50mC"
+    if normalized.startswith("RI"):
+        return "60m"
+    if normalized.startswith(("RA", "RG", "RS")):
+        return "70m"
+    return "Other"
+
+
+def outdoor_face(code):
+    """Outdoor faces: 60 cm for compound at 50 m, 122 cm otherwise."""
+    return "60" if outdoor_bucket(code) == "50mC" else "122"
+
+
+def outdoor_order(codes, flip=False):
+    """Buckets present in target order; "Other" always comes last."""
+    present = {outdoor_bucket(code) for code in codes}
+    ordered = [bucket for bucket in OUTDOOR_BUCKETS if bucket in present]
+    if flip:
+        ordered.reverse()
+    if "Other" in present:
+        ordered.append("Other")
+    return ordered
+
+
+def outdoor_layout(
+    df, targets, details, cfg, flip=False, forced_sessions=None,
+    existing_draw=None,
+):
+    """Outdoor mode, first stage: choose the distance of every target.
+
+    A small model over each archer's session and each target's distance.
+    Placing archers on targets with this layout fixed is far faster than
+    solving both at once. Weights approximate solve_schedule's tiers:
+    kept allocations, then single-club targets, then same-club triplets,
+    then college defaults. Returns one list of distances per session, or
+    None when no layout is found.
+    """
+    forced_sessions = forced_sessions or {}
+    distances = outdoor_order(df["_code"], flip)
+    rank_of = {distance: rank for rank, distance in enumerate(distances)}
+    ns = len(targets)
+    model = cp_model.CpModel()
+    objective = []
+
+    z = {}
+    for a, row in df.iterrows():
+        prefs = parse_session_preferences(row["Session Preference"])
+        wanted = None if prefs else college_default(row, cfg)
+        choices = []
+        for s in range(ns):
+            if prefs and s + 1 not in prefs:
+                continue
+            forced = forced_sessions.get(a)
+            if forced is None:
+                forced = forced_sessions.get(
+                    str(row["Membership Number"]).strip()
+                )
+            if forced is not None and int(forced) != s + 1:
+                continue
+            z[(a, s)] = model.NewBoolVar(f"z_{a}_{s}")
+            choices.append(z[(a, s)])
+            if wanted == s + 1:
+                objective.append(z[(a, s)])
+        model.AddExactlyOne(choices)
+
+    y = {}
+    for s in range(ns):
+        capacity = 2 if details[s] == "Single" else 4
+        for t in range(targets[s]):
+            for rank in range(len(distances)):
+                y[(s, t, rank)] = model.NewBoolVar(f"y_{s}_{t}_{rank}")
+            model.AddExactlyOne(
+                y[(s, t, rank)] for rank in range(len(distances))
+            )
+            if t > 0:
+                model.Add(
+                    sum(r * y[(s, t - 1, r)] for r in range(len(distances)))
+                    <= sum(r * y[(s, t, r)] for r in range(len(distances)))
+                )
+
+        for rank, distance in enumerate(distances):
+            used = sum(y[(s, t, rank)] for t in range(targets[s]))
+            members = [
+                a for a, row in df.iterrows()
+                if outdoor_bucket(row["_code"]) == distance and (a, s) in z
+            ]
+            count = sum(z[(a, s)] for a in members)
+            model.Add(count <= capacity * used)
+            model.Add(count >= used)
+            clubs = {str(df.at[a, "College"]).upper() for a in members}
+            for club in clubs:
+                own = [
+                    z[(a, s)] for a in members
+                    if str(df.at[a, "College"]).upper() == club
+                ]
+                others = [
+                    z[(a, s)] for a in members
+                    if str(df.at[a, "College"]).upper() != club
+                ]
+                # Every target needs one archer from another club...
+                single = model.NewIntVar(0, targets[s], f"single_{s}_{rank}_{club}")
+                model.Add(sum(others) + single >= used)
+                objective.append(-10_000 * single)
+                # ...and holds at most two from this one.
+                if capacity >= 3:
+                    triplet = model.NewIntVar(0, len(own), f"trip_{s}_{rank}_{club}")
+                    model.Add(sum(own) <= 2 * used + triplet)
+                    objective.append(-100 * triplet)
+
+    # Kept allocations: same session and a target of the same distance.
+    if existing_draw is not None and not existing_draw.empty:
+        members = df["Membership Number"].astype(str).str.strip()
+        old = existing_draw.assign(
+            _member=existing_draw["Membership Number"].astype(str).str.strip()
+        )
+        unique_old = old["_member"].value_counts()
+        unique_new = members.value_counts()
+        for _, previous in old.iterrows():
+            member = previous["_member"]
+            if unique_old.get(member, 0) != 1 or unique_new.get(member, 0) != 1:
+                continue
+            a = members.index[members.eq(member)][0]
+            s, t = int(previous["Session"]) - 1, int(previous["Target"]) - 1
+            if (a, s) not in z or not 0 <= t < (targets[s] if s < ns else 0):
+                continue
+            rank = rank_of[outdoor_bucket(df.at[a, "_code"])]
+            kept = model.NewBoolVar(f"kept_{a}")
+            model.Add(kept <= z[(a, s)])
+            model.Add(kept <= y[(s, t, rank)])
+            objective.append(1_000_000 * kept)
+
+    model.Maximize(sum(objective))
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = max(
+        5.0, float(cfg["solver_time_limit_seconds"]) / 4
+    )
+    solver.parameters.num_search_workers = 8
+    if solver.Solve(model) not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return None
+    return [
+        [
+            next(
+                distances[rank] for rank in range(len(distances))
+                if solver.Value(y[(s, t, rank)])
+            )
+            for t in range(targets[s])
+        ]
+        for s in range(ns)
+    ]
+
+
 def solve_schedule(
     df,
     targets,
@@ -982,9 +1147,37 @@ def solve_schedule(
     face_overrides=None,
     clustering_mode=False,
     vegas_mode=False,
+    outdoor_mode=False,
+    outdoor_flip=False,
+    outdoor_targets=None,
 ):
+    if outdoor_mode and outdoor_targets is None:
+        # Two stages: the distance of every target first, then the draw on
+        # that layout. If the layout admits no draw, solve both together.
+        layout = outdoor_layout(
+            df, targets, details, cfg, outdoor_flip, forced_sessions,
+            existing_draw,
+        )
+        if layout is not None:
+            try:
+                return solve_schedule(
+                    df, targets, details, cfg, campanile_mode,
+                    forced_sessions, existing_draw, face_overrides,
+                    clustering_mode, vegas_mode, outdoor_mode, outdoor_flip,
+                    outdoor_targets=layout,
+                )
+            except ValueError:
+                pass
+        outdoor_targets = False
     if clustering_mode:
         campanile_mode = False
+    if outdoor_mode:
+        # Outdoor faces follow the distance: no Vegas, no face overrides,
+        # and no 3s/40 pairing rules.
+        campanile_mode = False
+        clustering_mode = False
+        vegas_mode = False
+        face_overrides = {}
 
     n = len(df)
     ns = len(targets)
@@ -1085,7 +1278,7 @@ def solve_schedule(
                         "3s", "vegas",
                     }
 
-                    if is_vegas:
+                    if is_vegas or outdoor_mode:
                         pass
                     elif face_type == "3s":
                         model.Add(var <= f3)
@@ -1193,6 +1386,10 @@ def solve_schedule(
     # archers from one club, so the solver can still find a valid draw.
     club_penalties = []
     campanile_penalties = []
+    single_club_targets = []
+    distances = (
+        outdoor_order(df["_code"], outdoor_flip) if outdoor_mode else []
+    )
     for s in range(ns):
         letters = ["A", "B"] if details[s] == "Single" else ["A", "B", "C", "D"]
         clubs = sorted(set(df["College"].astype(str).str.upper()))
@@ -1229,9 +1426,41 @@ def solve_schedule(
                 model.Add(sum(club_members) <= 2 + len(letters) * too_many)
                 model.Add(sum(club_members) >= 3 * too_many)
                 club_penalties.append(too_many)
-            # The model fills target blocks; requiring two club indicators
-            # therefore enforces the two-club rule on each occupied target.
-            model.Add(sum(club_presence.values()) >= 2)
+            if outdoor_mode:
+                # Every target is used. Two clubs are preferred, but a
+                # distance bucket may leave no other choice.
+                model.Add(sum(target_vars) >= 1)
+                single_club = model.NewBoolVar(f"single_club_{s}_{t}")
+                single_club_targets.append(single_club)
+                model.Add(sum(club_presence.values()) + single_club >= 2)
+
+                # One distance per target, in distance order along the line.
+                distance_vars = []
+                for rank, distance in enumerate(distances):
+                    uses = model.NewBoolVar(f"distance_{s}_{t}_{rank}")
+                    distance_vars.append(uses)
+                    if outdoor_targets:
+                        # The first stage fixed this target's distance.
+                        model.Add(uses == int(outdoor_targets[s][t] == distance))
+                    members = [
+                        x[(a, s, t, letter)]
+                        for a, row in df.iterrows()
+                        if outdoor_bucket(row["_code"]) == distance
+                        for letter in letters
+                    ]
+                    model.Add(sum(members) <= len(letters) * uses)
+                model.AddExactlyOne(distance_vars)
+                distance_rank = sum(
+                    rank * uses for rank, uses in enumerate(distance_vars)
+                )
+                if t > 0:
+                    model.Add(previous_rank <= distance_rank)
+                previous_rank = distance_rank
+            else:
+                # The model fills target blocks; requiring two club
+                # indicators therefore enforces the two-club rule on each
+                # occupied target.
+                model.Add(sum(club_presence.values()) >= 2)
 
             if campanile_mode:
                 non_beginners = [
@@ -1388,19 +1617,27 @@ def solve_schedule(
     # Hard session preferences are already enforced above.
     # Face compatibility is also enforced by the model constraints.
     # Therefore preservation can only choose among otherwise valid draws.
+    lower_score_bound = (
+        10_000_000 * len(club_penalties)
+        + preference_score_bound
+        + 1000 * clustering_score_bound
+        + cluster_order_score_bound
+    )
+    # Outdoor: one single-club target outweighs every lower soft score.
+    single_club_weight = lower_score_bound + 1
+
     preservation_weight = 1000
     if preservation_score:
         # One additional preserved slot outweighs every possible soft score.
         secondary_score_bound = (
-            10_000_000 * len(club_penalties)
-            + preference_score_bound
-            + 1000 * clustering_score_bound
-            + cluster_order_score_bound
+            single_club_weight * len(single_club_targets)
+            + lower_score_bound
         )
         preservation_weight = secondary_score_bound + 1
 
     model.Maximize(
         preservation_weight * sum(preservation_score)
+        - single_club_weight * sum(single_club_targets)
         + sum(preference_score)
         - 10_000_000 * sum(club_penalties)
         + 1000 * sum(clustering_score)
@@ -1419,6 +1656,11 @@ def solve_schedule(
         raise ValueError(
             "No valid draw found. Review target capacity, face types, "
             "session restrictions and target-block requirements."
+            + (
+                " In Outdoor mode each target holds one distance only, so "
+                "each distance needs its own targets."
+                if outdoor_mode else ""
+            )
         )
 
     result = []
@@ -1437,7 +1679,9 @@ def solve_schedule(
                 "College": row["College"],
                 "Bow Type": row["Bow Type"],
                 "Target Face": (
-                    "Vegas"
+                    outdoor_face(row["_code"])
+                    if outdoor_mode
+                    else "Vegas"
                     if vegas_mode
                     and str(face_overrides.get(a, row["_face"])).lower()
                     in {"3s", "vegas"}
@@ -1623,6 +1867,8 @@ def target_face_swaps(
     campanile_mode=True,
     clustering_mode=False,
     vegas_mode=False,
+    outdoor_mode=False,
+    outdoor_flip=False,
 ):
     """Try both face-swap directions, then each independently.
 
@@ -1635,6 +1881,11 @@ def target_face_swaps(
     full schedule is returned; if none succeeds, the original draw
     is left unchanged and an error is raised.
     """
+    if outdoor_mode:
+        raise ValueError(
+            "In Outdoor mode target faces follow the distance (60 for 50mC, "
+            "122 otherwise) and cannot be swapped."
+        )
     original_draw = draw.copy()
     requested = []
     seen_locations = set()
@@ -1743,6 +1994,8 @@ def target_face_swaps(
                 face_overrides=face_overrides,
                 clustering_mode=clustering_mode,
                 vegas_mode=vegas_mode,
+                outdoor_mode=outdoor_mode,
+                outdoor_flip=outdoor_flip,
             )
 
             # The first feasible full schedule wins.
@@ -2075,7 +2328,17 @@ def _render_duplicate_archer_form(st, draw):
         # Find a vacant position in the destination session, respecting face types.
         configured_targets = st.session_state.get("last_targets", [])
         configured_details = st.session_state.get("last_details", [])
-        vegas_mode = st.session_state.get("vegas_mode", False)
+        outdoor_mode = st.session_state.get("outdoor_mode", False)
+        vegas_mode = (
+            st.session_state.get("vegas_mode", False) and not outdoor_mode
+        )
+        # The copy is a Guest; outdoors it may only join a target at its
+        # distance, and every free position there shares its face.
+        duplicate_bow = str(source.get("Bow Type", "") or "").strip()
+        duplicate_code = (
+            f"{duplicate_bow[0].upper()}G" if duplicate_bow else "G"
+        )
+        duplicate_distance = outdoor_bucket(duplicate_code)
 
         if destination <= len(configured_targets):
             target_limit = int(configured_targets[destination - 1])
@@ -2187,6 +2450,8 @@ def _render_duplicate_archer_form(st, draw):
 
         if vegas_mode and required_face == "3s":
             required_face = "vegas"
+        if outdoor_mode:
+            required_face = outdoor_face(duplicate_code)
 
         occupied = {
             (
@@ -2201,7 +2466,15 @@ def _render_duplicate_archer_form(st, draw):
         # First pass: find a directly compatible vacancy.
         for target_number in range(1, target_limit + 1):
             for pos in positions:
-                if vegas_mode:
+                if outdoor_mode:
+                    rows_here = target_rows(destination_draw, target_number)
+                    if (target_number, pos) not in occupied and all(
+                        outdoor_bucket(code) == duplicate_distance
+                        for code in rows_here.get("Category Code", [])
+                    ):
+                        chosen = (target_number, pos)
+                        break
+                elif vegas_mode:
                     if (target_number, pos) not in occupied:
                         chosen = (target_number, pos)
                         break
@@ -2216,7 +2489,7 @@ def _render_duplicate_archer_form(st, draw):
 
         # Second pass: if necessary, move one archer to free a compatible
         # pair. Never change the moved archer's Target Face.
-        if chosen is None and not vegas_mode:
+        if chosen is None and not vegas_mode and not outdoor_mode:
             for target_number in range(1, target_limit + 1):
                 for pos in positions:
                     if position_is_occupied(destination_draw, target_number, pos):
@@ -2304,6 +2577,12 @@ def _render_duplicate_archer_form(st, draw):
                 if chosen is not None:
                     break
 
+        if chosen is None and outdoor_mode:
+            raise ValueError(
+                f"Session {destination} has no vacant position on a "
+                f"{duplicate_distance} target. "
+                "Increase capacity or adjust the draw."
+            )
         if chosen is None:
             raise ValueError(
                 f"Session {destination} has no vacant position compatible "
@@ -2362,7 +2641,9 @@ def _render_duplicate_archer_form(st, draw):
         duplicate["Target"] = int(target)
         duplicate["Position"] = position
         duplicate["Membership Number"] = duplicate_member
-        duplicate["Target Face"] = target_face(duplicate)
+        duplicate["Target Face"] = (
+            required_face if outdoor_mode else target_face(duplicate)
+        )
 
         if "Category" in duplicate.index:
             duplicate["Category"] = "guest"
@@ -2856,26 +3137,48 @@ if not df.empty:
 
     target_mode = st.radio(
         "Target grouping mode",
-        ["Campanile", "Cluster by class", "Standard"],
+        ["Campanile", "Cluster by class", "Standard", "Outdoor"],
         index=0,
         horizontal=True,
         key="target_grouping_mode",
         help=(
             "Campanile avoids targets made entirely of beginners. "
             "Cluster by class makes a best effort to group matching classes. "
+            "Outdoor keeps one distance per target (30m BB, 40m BI, "
+            "50m BA/BG/BS/RB, 50mC compound, 60m RI, 70m RA/RG/RS), "
+            "shortest distance first. "
             "These modes are mutually exclusive."
         ),
     )
     campanile_mode = target_mode == "Campanile"
     clustering_mode = target_mode == "Cluster by class"
+    outdoor_mode = target_mode == "Outdoor"
     st.session_state["campanile_mode"] = campanile_mode
     st.session_state["clustering_mode"] = clustering_mode
+    st.session_state["outdoor_mode"] = outdoor_mode
+
+    outdoor_flip = False
+    if outdoor_mode:
+        outdoor_flip = st.toggle(
+            "Flip distance order",
+            value=False,
+            key="outdoor_flip_toggle",
+            help=(
+                "By default the shortest distance is on target 1. Flip to put "
+                "the longest distance on target 1."
+            ),
+        )
+    st.session_state["outdoor_flip"] = outdoor_flip
 
     vegas_mode = st.toggle(
         "Replace all 3s faces with Vegas",
         value=False,
         key="vegas_mode",
+        disabled=outdoor_mode,
         help=(
+            "Not available in Outdoor mode, where faces are 60 for 50mC "
+            "and 122 otherwise."
+            if outdoor_mode else
             "Vegas faces can be assigned to any position. A target may have "
             "zero to four Vegas archers, subject to its position capacity."
         ),
@@ -2891,6 +3194,8 @@ if not df.empty:
                 campanile_mode=campanile_mode,
                 clustering_mode=clustering_mode,
                 vegas_mode=vegas_mode,
+                outdoor_mode=outdoor_mode,
+                outdoor_flip=outdoor_flip,
                 existing_draw=st.session_state.get("draw"),
             )
             hth = head_to_heads(df)
@@ -3021,6 +3326,8 @@ if "draw" in st.session_state:
                         existing_draw=st.session_state["draw"].copy(),
                         clustering_mode=st.session_state.get("clustering_mode", False),
                         vegas_mode=st.session_state.get("vegas_mode", False),
+                        outdoor_mode=st.session_state.get("outdoor_mode", False),
+                        outdoor_flip=st.session_state.get("outdoor_flip", False),
                     )
                     st.session_state["archers"] = roster[REQUIRED].reset_index(drop=True)
                     st.session_state["draw"] = new_draw
@@ -3326,6 +3633,8 @@ if "draw" in st.session_state:
                     existing_draw=st.session_state["draw"].copy(),
                     clustering_mode=st.session_state.get("clustering_mode", False),
                     vegas_mode=st.session_state.get("vegas_mode", False),
+                    outdoor_mode=st.session_state.get("outdoor_mode", False),
+                    outdoor_flip=st.session_state.get("outdoor_flip", False),
                 )
                 st.session_state["archers"] = roster[REQUIRED].reset_index(drop=True)
                 st.session_state["draw"] = new_draw
@@ -3372,6 +3681,8 @@ if "draw" in st.session_state:
                             existing_draw=st.session_state["draw"].copy(),
                             clustering_mode=st.session_state.get("clustering_mode", False),
                             vegas_mode=st.session_state.get("vegas_mode", False),
+                            outdoor_mode=st.session_state.get("outdoor_mode", False),
+                            outdoor_flip=st.session_state.get("outdoor_flip", False),
                         )
                         st.session_state["archers"] = roster
                         st.session_state["draw"] = new_draw
@@ -3502,6 +3813,21 @@ if "draw" in st.session_state:
                             raise ValueError(
                                 "This move creates an incompatible target-face combination."
                             )
+                        if st.session_state.get("outdoor_mode", False):
+                            for session_number, target_number in (
+                                (destination_session, destination_target),
+                                source_location[:2],
+                            ):
+                                codes = updated.loc[
+                                    updated["Session"].eq(session_number)
+                                    & updated["Target"].eq(target_number),
+                                    "Category Code",
+                                ]
+                                if len({outdoor_bucket(c) for c in codes}) > 1:
+                                    raise ValueError(
+                                        "This move puts archers shooting "
+                                        "different distances on one target."
+                                    )
 
                         updated = updated.sort_values(
                             location_cols
@@ -3547,6 +3873,8 @@ if "draw" in st.session_state:
                         "clustering_mode", False
                     ),
                     vegas_mode=st.session_state.get("vegas_mode", False),
+                    outdoor_mode=st.session_state.get("outdoor_mode", False),
+                    outdoor_flip=st.session_state.get("outdoor_flip", False),
                 )
 
                 st.session_state["draw"] = new_draw
@@ -3666,6 +3994,8 @@ if "draw" in st.session_state:
                     existing_draw=st.session_state["draw"].copy(),
                     clustering_mode=st.session_state.get("clustering_mode", False),
                     vegas_mode=st.session_state.get("vegas_mode", False),
+                    outdoor_mode=st.session_state.get("outdoor_mode", False),
+                    outdoor_flip=st.session_state.get("outdoor_flip", False),
                 )
 
                 st.session_state["archers"] = roster[REQUIRED].reset_index(drop=True)

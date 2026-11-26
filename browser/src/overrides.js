@@ -4,6 +4,7 @@
 // change or the archer is removed. (app.py applies a face swap to one solve
 // only.)
 import { clean, normalizeRoster } from "./roster.js";
+import { OUTDOOR_FACES } from "./scheduler.js";
 
 const FACE_FIELDS = ["Bow Type", "Category", "Gender"];
 
@@ -15,10 +16,11 @@ const derivedFaces = (roster) =>
 
 // Returns overrides with `member` set to `face`, or cleared when `face` is
 // the archer's derived face.
+// Outdoor faces (60, 122) follow the distance and are never overrides.
 export function setOverride(overrides, roster, member, face) {
   const next = { ...overrides };
   const derived = derivedFaces(roster).get(member);
-  if (derived === undefined || solverFace(face) === derived) delete next[member];
+  if (derived === undefined || OUTDOOR_FACES.includes(clean(face)) || solverFace(face) === derived) delete next[member];
   else next[member] = solverFace(face);
   return next;
 }

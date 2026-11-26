@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import loadHighs from "highs";
-import { fitTargetCapacity } from "../src/scheduler.js";
+import { fitTargetCapacity, outdoorBucket } from "../src/scheduler.js";
 import {
   DRAW_COLUMNS,
   normalizeRoster,
@@ -48,7 +48,9 @@ async function solve(archers, options = {}) {
     config: { ...baseConfig, ...options.config },
     mode: options.mode ?? "Standard",
     vegasMode: options.vegasMode ?? false,
+    flipOrder: options.flipOrder ?? false,
     existingDraw: options.existingDraw ?? [],
+    faceOverrides: options.faceOverrides ?? {},
   });
   return draw;
 }
@@ -172,6 +174,95 @@ test("only Campanile mode rejects an all-beginner target", async () => {
     assert.equal(draw.length, 4, mode);
   }
   await assert.rejects(solve(archers, { mode: "Campanile" }));
+});
+
+function distancesByTarget(draw) {
+  const distances = new Map();
+  for (const row of draw) {
+    const key = `${row.Session}.${row.Target}`;
+    if (!distances.has(key)) distances.set(key, new Set());
+    distances.get(key).add(outdoorBucket(row["Category Code"]));
+  }
+  return distances;
+}
+
+test("maps outdoor classes to their distance buckets", () => {
+  const expected = {
+    BBO: "30m", BBF: "30m", BIO: "40m", BIF: "40m",
+    BAO: "50m", BAF: "50m", BG: "50m", BS: "50m", RBO: "50m", RBF: "50m",
+    CO: "50mC", CF: "50mC", CG: "50mC", CS: "50mC",
+    RIO: "60m", RIF: "60m", RAO: "70m", RAF: "70m", RG: "70m", RS: "70m",
+  };
+  for (const [code, bucket] of Object.entries(expected)) assert.equal(outdoorBucket(code), bucket, code);
+});
+
+const outdoorRoster = () => [
+  archer("RA1", { category: "advanced", college: "QUB" }),
+  archer("RA2", { category: "advanced", college: "UCC" }),
+  archer("C1", { bow: "compound", category: "beginner", college: "QUB" }),
+  archer("C2", { bow: "compound", category: "advanced", college: "UCC" }),
+  archer("BB1", { bow: "barebow", category: "beginner", college: "QUB" }),
+  archer("BB2", { bow: "barebow", category: "beginner", college: "UCC" }),
+  archer("RB1", { category: "beginner", college: "UCD" }),
+  archer("BA1", { bow: "barebow", category: "advanced", college: "UL" }),
+];
+
+test("outdoor mode keeps one distance per target, shortest first", async () => {
+  const draw = await solve(outdoorRoster(), { targets: [4], mode: "Outdoor" });
+  assert.equal(draw.length, 8);
+  const distances = distancesByTarget(draw);
+  for (const [target, set] of distances) assert.equal(set.size, 1, `target ${target} mixes ${[...set]}`);
+  assert.deepEqual([1, 2, 3, 4].map((target) => [...distances.get(`1.${target}`)][0]), ["30m", "50m", "50mC", "70m"]);
+  for (const row of draw) {
+    assert.equal(row["Target Face"], outdoorBucket(row["Category Code"]) === "50mC" ? "60" : "122", row.Archer);
+  }
+});
+
+test("outdoor mode ignores the 3s/40 face rules and face overrides", async () => {
+  // A 3s and a 40 archer cannot share a Single target indoors.
+  const archers = [archer("RA1", { college: "QUB" }), archer("RA2", { college: "UCC" })];
+  const options = { details: ["Single"], faceOverrides: { 1: "40" } };
+  await assert.rejects(solve(archers, { ...options, mode: "Standard" }));
+  const draw = await solve(archers, { ...options, mode: "Outdoor" });
+  assert.deepEqual(draw.map((row) => row["Target Face"]), ["122", "122"]);
+});
+
+test("outdoor flip order puts the longest distance first", async () => {
+  const draw = await solve(outdoorRoster(), { targets: [4], mode: "Outdoor", flipOrder: true });
+  const distances = distancesByTarget(draw);
+  assert.deepEqual([1, 2, 3, 4].map((target) => [...distances.get(`1.${target}`)][0]), ["70m", "50mC", "50m", "30m"]);
+});
+
+test("outdoor mode allows a single-college target to keep distances apart", async () => {
+  // The only 70m archers are both from QUB.
+  const archers = [
+    archer("RA1", { category: "advanced", college: "QUB" }),
+    archer("RA2", { category: "advanced", college: "QUB" }),
+    archer("RB1", { category: "beginner", college: "UCC" }),
+    archer("RB2", { category: "beginner", college: "UCD" }),
+  ];
+  const draw = await solve(archers, { targets: [2], mode: "Outdoor" });
+  const distances = distancesByTarget(draw);
+  assert.deepEqual([...distances.get("1.1")], ["50m"]);
+  assert.deepEqual([...distances.get("1.2")], ["70m"]);
+});
+
+test("outdoor mode prefers two colleges on a target when possible", async () => {
+  const archers = [
+    archer("RA1", { category: "advanced", college: "QUB" }),
+    archer("RA2", { category: "advanced", college: "QUB" }),
+    archer("RA3", { category: "advanced", college: "UCC" }),
+    archer("RA4", { category: "advanced", college: "UCC" }),
+  ];
+  const draw = await solve(archers, { targets: [2], details: ["Single"], mode: "Outdoor" });
+  for (const [target, colleges] of collegeCountsByTarget(draw)) {
+    assert.equal(colleges.size, 2, `target ${target}`);
+  }
+});
+
+test("outdoor mode ignores Vegas", async () => {
+  const draw = await solve(outdoorRoster(), { targets: [4], mode: "Outdoor", vegasMode: true });
+  assert.equal(draw.filter((row) => row["Target Face"] === "Vegas").length, 0);
 });
 
 test("allows four Vegas archers on one target", async () => {

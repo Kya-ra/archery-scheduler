@@ -75,7 +75,7 @@ After importing a roster:
 1. Set the number of sessions (1–8).
 2. For each session, set its target count (1–200) and choose `Single` or `Double`. Single targets hold two archers (`A/B`); Double targets hold four (`A/B/C/D`). The app displays each session's and the event's total capacity.
 3. Choose a target grouping mode.
-4. Optionally enable **Replace all 3s faces with Vegas**.
+4. Optionally enable **Replace all 3s faces with Vegas** (not available in Outdoor mode), or in Outdoor mode **Flip distance order**.
 5. Click **Generate schedule**.
 
 Explicit session preferences are hard constraints. A blank preference uses the college's configured default as a soft preference. Every archer is assigned once, and the total configured capacity must be sufficient. Every target must be used, contain archers from at least two colleges, and include at least one qualifying archer: an archer on a 3s face, intermediate or advanced archer, or guest/senior league archer. Three or more archers from the same college are discouraged but allowed when needed.
@@ -85,8 +85,20 @@ Explicit session preferences are hard constraints. A blank preference uses the c
 - **Campanile**: every target must contain at least one non-beginner archer.
 - **Cluster by class**: disables the Campanile rule and makes a best effort to group gender-neutral classes. It prioritizes `C`, `BB`, `BI`, `BA`, `RB`, `RI`, then `RA`, with earlier groups favored on lower-numbered targets. Guest and senior league classes follow these groups. This is a preference, not a guarantee.
 - **Standard**: uses neither the Campanile nor class-clustering objective.
+- **Outdoor**: every target holds a single distance, and distances are placed in order along each session's targets, shortest distance on target 1. Turn on **Flip distance order** to put the longest distance on target 1. The distances are:
 
-These three choices are mutually exclusive. The target-validity requirements above apply in every mode.
+  | Distance | Classes |
+  | --- | --- |
+  | 30m | `BB` (barebow beginner) |
+  | 40m | `BI` |
+  | 50m | `BA`, `BG`, `BS`, `RB` |
+  | 50mC | all compound: `C`, `CG`, `CS` |
+  | 60m | `RI` |
+  | 70m | `RA`, `RG`, `RS` |
+
+  Keeping distances apart takes priority over the other target rules: a target may hold archers from one college, or a single archer, when a distance leaves no other choice (two colleges per target is still strongly preferred). Target faces are `60` for 50mC and `122` for every other distance, so the 3s/40 face pairing rules, Vegas and **Swap target face type** do not apply in this mode. Manual moves and duplicates are rejected if they would put two distances on one target. Each distance needs its own targets, so an Outdoor draw can need more targets than the archer count alone suggests.
+
+These choices are mutually exclusive. The target-validity requirements above apply in every mode except where Outdoor relaxes them.
 
 ### Target faces and Vegas
 
@@ -140,7 +152,7 @@ The `browser/` directory contains a static edition of the same app that runs ent
 It has the same features as the Streamlit edition:
 
 - Import rosters from CSV, TSV, TAB, TXT, XLSX or ODS (including IANSEO exports and headerless List Load files), or copy an existing schedule.
-- Generate schedules with the same rules and preferences: Campanile, Cluster by class or Standard grouping, Vegas faces, college default sessions, and keeping existing allocations when regenerating.
+- Generate schedules with the same rules and preferences: Campanile, Cluster by class, Standard or Outdoor grouping, Vegas faces, college default sessions, and keeping existing allocations when regenerating.
 - Edit the draw: edit an archer, duplicate an archer into another session, delete allocations or archers, batch session changes, session/target swaps, target face swaps, target block number swaps and class swaps.
 - Head-to-head analysis, the session summary and class counts.
 - Download the Excel workbook or the shooting list CSV, and copy or download the IANSEO participant import.

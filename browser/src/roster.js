@@ -523,7 +523,7 @@ export function restoreImportedDraw(table, incoming) {
     seenArchers.set(member, sheetRow);
 
     const importedFace = cell(source, faceColumn).toLowerCase();
-    const face = ["3s", "40", "vegas"].includes(importedFace)
+    const face = ["3s", "40", "vegas", "60", "122"].includes(importedFace)
       ? importedFace === "vegas" ? "Vegas" : importedFace
       : archer._face;
     restored.push({ ...makeDrawRow(archer, session, target, position, face), "Membership Number": member });

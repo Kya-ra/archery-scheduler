@@ -9,6 +9,36 @@ import {
 // non-beginner recurve, then recurve beginners and barebow, then "Other".
 const CLASS_ORDER = ["C/R", "RB/B"];
 
+// Outdoor mode distance buckets, shortest first. Every target holds archers
+// from one bucket only.
+export const OUTDOOR_BUCKETS = ["30m", "40m", "50m", "50mC", "60m", "70m"];
+
+export function outdoorBucket(code) {
+  const normalized = String(code ?? "").trim().toUpperCase();
+  if (normalized.startsWith("BB")) return "30m";
+  if (normalized.startsWith("BI")) return "40m";
+  if (["BA", "BG", "BS", "RB"].some((prefix) => normalized.startsWith(prefix))) return "50m";
+  if (normalized.startsWith("C")) return "50mC";
+  if (normalized.startsWith("RI")) return "60m";
+  if (["RA", "RG", "RS"].some((prefix) => normalized.startsWith(prefix))) return "70m";
+  return "Other";
+}
+
+// Outdoor target faces: 60 cm for compound at 50 m, 122 cm for the rest.
+// Each distance uses one face, so the 3s/40 pairing rules do not apply.
+export const outdoorFace = (code) => (outdoorBucket(code) === "50mC" ? "60" : "122");
+export const OUTDOOR_FACES = ["60", "122"];
+
+// Outdoor buckets present in the roster, in target order. "Other" (no
+// recognised class) always comes last.
+export function outdoorOrder(codes, flipOrder = false) {
+  const present = new Set([...codes].map(outdoorBucket));
+  const ordered = OUTDOOR_BUCKETS.filter((bucket) => present.has(bucket));
+  if (flipOrder) ordered.reverse();
+  if (present.has("Other")) ordered.push("Other");
+  return ordered;
+}
+
 const clean = (value) => String(value ?? "").trim();
 
 function sessionEligible(archer, sessionNumber, config) {
@@ -77,6 +107,9 @@ export function fitTargetCapacity(targets, details, archerCount, maxTargets = 20
 export const CLUB_TRIPLET_PENALTY = 10_000_000;
 export const COLLEGE_DEFAULT_SCORE = 10_000;
 export const CLUSTER_THRESHOLD_SCALE = 1000;
+// Outdoor mode only: a target with a single college, allowed when a distance
+// bucket leaves no other choice. The tiered solve ranks it above triplets.
+export const SINGLE_COLLEGE_PENALTY = 100_000_000;
 const CLUSTER_THRESHOLDS = [[2, 1], [3, 2], [4, 3]];
 
 function sortedBuckets(archers) {
@@ -144,13 +177,167 @@ export function fullCapacityParityProblem(archers, targets, details, vegasMode) 
 }
 
 // Every target needs archers from at least two colleges, so every target
-// holds at least two archers.
-export function tooManyTargetsProblem(archerCount, targets) {
+// holds at least two archers. In Outdoor mode a target may hold one archer.
+export function tooManyTargetsProblem(archerCount, targets, mode = "") {
   const total = targets.reduce((sum, count) => sum + Number(count), 0);
+  if (mode === "Outdoor") {
+    return total > archerCount
+      ? `There are ${total} targets, but every target needs at least one archer, `
+        + `so ${archerCount} archers can fill at most ${archerCount}. Reduce the number of targets.`
+      : null;
+  }
   return 2 * total > archerCount
     ? `There are ${total} targets, but every target needs at least two archers from different colleges, `
       + `so ${archerCount} archers can fill at most ${Math.floor(archerCount / 2)}. Reduce the number of targets.`
     : null;
+}
+
+// One distance bucket per target (distance_<session>_<target>_<rank>), with
+// ranks non-decreasing along the session's targets.
+function addDistanceRows(model, distances, session, target, capacity, memberTerms, addRow) {
+  const key = `${session}_${target}`;
+  const ranked = distances.map((distance, rank) => {
+    const variable = `distance_${key}_${rank}`;
+    addVariable(model, variable);
+    if (memberTerms) {
+      addRow(`distance_fill_${key}_${rank}`, { max: 0 }, [
+        ...memberTerms((row) => outdoorBucket(row._code) === distance),
+        [variable, -capacity],
+      ]);
+    }
+    return [variable, rank];
+  });
+  addRow(`distance_one_${key}`, { equal: 1 }, ranked.map(([variable]) => [variable, 1]));
+  if (target > 0) {
+    addRow(`distance_order_${key}`, { max: 0 }, ranked.filter(([, rank]) => rank).flatMap(([variable, rank]) => [
+      [`distance_${session}_${target - 1}_${rank}`, rank],
+      [variable, -rank],
+    ]));
+  }
+  return ranked;
+}
+
+// Outdoor mode, first stage: chooses each archer's session and the distance
+// of every target. Placing archers on targets is then a far smaller model.
+// The weights approximate the target model's tiers: preserved allocations,
+// then single-college targets, then same-college triplets, then college
+// defaults.
+export function createOutdoorLayoutModel({
+  archers,
+  targets,
+  details,
+  config,
+  flipOrder = false,
+  existingDraw = [],
+  preserveExistingHard = false,
+  forcedSessions = {},
+}) {
+  const model = { optimize: "score", opType: "max", constraints: {}, variables: {}, binaries: {}, ints: {} };
+  const addRow = (name, bounds, terms) => {
+    addConstraint(model, name, bounds);
+    for (const [variable, coefficient] of terms) addTerm(model, variable, name, coefficient);
+  };
+  const distances = outdoorOrder(archers.map((archer) => archer._code), flipOrder);
+  const bucketOf = archers.map((archer) => distances.indexOf(outdoorBucket(archer._code)));
+  const colleges = archers.map((archer) => archer.College.toUpperCase());
+  const collegeIndex = new Map([...new Set(colleges)].sort().map((college, index) => [college, index]));
+  const previous = previousTargets(existingDraw, archers);
+  const sessionVars = archers.map(() => new Map());
+
+  for (let archer = 0; archer < archers.length; archer += 1) {
+    const explicit = parseSessionPreferences(archers[archer]["Session Preference"]);
+    const wantedSession = defaultSession(archers[archer], config);
+    const fixed = preserveExistingHard ? previous.get(archer) : null;
+    const terms = [];
+    for (let session = 0; session < targets.length; session += 1) {
+      const sessionNumber = session + 1;
+      if (explicit.length && !explicit.includes(sessionNumber)) continue;
+      const forced = forcedSessions[archer];
+      if (forced !== undefined && Number(forced) !== sessionNumber) continue;
+      if (!sessionEligible(archers[archer], sessionNumber, config)) continue;
+      if (fixed && fixed.session !== session) continue;
+      const variable = `z_${archer}_${session}`;
+      addVariable(model, variable, wantedSession === sessionNumber ? 1 : 0);
+      sessionVars[archer].set(session, variable);
+      terms.push([variable, 1]);
+    }
+    addRow(`session_${archer}`, { equal: 1 }, terms);
+  }
+
+  const counts = [];
+  for (let session = 0; session < targets.length; session += 1) {
+    const capacity = positionFor(details[session]).length;
+    const perTarget = [];
+    for (let target = 0; target < targets[session]; target += 1) {
+      perTarget.push(addDistanceRows(model, distances, session, target, capacity, null, addRow));
+    }
+    counts.push(distances.map((_, rank) => perTarget.map((ranked) => [ranked[rank][0], 1])));
+
+    distances.forEach((_, rank) => {
+      const targetsHere = counts[session][rank];
+      const members = archers
+        .map((_, archer) => archer)
+        .filter((archer) => bucketOf[archer] === rank && sessionVars[archer].has(session));
+      const memberTerms = (filter = () => true) => members
+        .filter(filter)
+        .map((archer) => [sessionVars[archer].get(session), 1]);
+      const key = `${session}_${rank}`;
+      addRow(`group_capacity_${key}`, { max: 0 }, [
+        ...memberTerms(), ...targetsHere.map(([variable]) => [variable, -capacity]),
+      ]);
+      addRow(`group_used_${key}`, { min: 0 }, [
+        ...memberTerms(), ...targetsHere.map(([variable]) => [variable, -1]),
+      ]);
+      for (const college of new Set(members.map((archer) => colleges[archer]))) {
+        const own = (archer) => colleges[archer] === college;
+        const tag = `${key}_${collegeIndex.get(college)}`;
+        // Every target needs one archer from another college...
+        const single = `layout_single_${tag}`;
+        addVariable(model, single, -10_000, true);
+        addRow(`layout_mix_${tag}`, { min: 0 }, [
+          ...memberTerms((archer) => !own(archer)),
+          ...targetsHere.map(([variable]) => [variable, -1]),
+          [single, 1],
+        ]);
+        // ...and holds at most two from this one.
+        if (capacity >= 3) {
+          const triplet = `layout_triplet_${tag}`;
+          addVariable(model, triplet, -100, true);
+          addRow(`layout_triplet_${tag}`, { max: 0 }, [
+            ...memberTerms(own),
+            ...targetsHere.map(([variable]) => [variable, -2]),
+            [triplet, -1],
+          ]);
+        }
+      }
+    });
+  }
+
+  // Preserved allocations: same session and a target of the same distance.
+  for (const [archer, slot] of previous) {
+    const sessionVariable = sessionVars[archer].get(slot.session);
+    if (slot.target >= (targets[slot.session] ?? 0) || bucketOf[archer] < 0) {
+      if (preserveExistingHard) throw new Error("A previous allocation is outside the current setup.");
+      continue;
+    }
+    const distanceVariable = `distance_${slot.session}_${slot.target}_${bucketOf[archer]}`;
+    if (preserveExistingHard) {
+      addRow(`keep_${archer}`, { equal: 1 }, [[distanceVariable, 1]]);
+      continue;
+    }
+    if (!sessionVariable) continue;
+    const kept = `kept_${archer}`;
+    addVariable(model, kept, 1_000_000);
+    addRow(`kept_session_${archer}`, { max: 0 }, [[kept, 1], [sessionVariable, -1]]);
+    addRow(`kept_distance_${archer}`, { max: 0 }, [[kept, 1], [distanceVariable, -1]]);
+  }
+
+  // Reads the target distances from a solution of this model.
+  const layoutFrom = (solution) => targets.map((count, session) => Array.from({ length: count }, (_, target) => {
+    const rank = distances.findIndex((_, index) => Number(solution[`distance_${session}_${target}_${index}`] ?? 0) >= 0.5);
+    return distances[rank];
+  }));
+  return { model, layoutFrom };
 }
 
 // Chooses a target for every archer; drawFromTargetSolution then places
@@ -162,13 +349,23 @@ export function createTargetScheduleModel({
   config,
   mode = "Campanile",
   vegasMode = false,
+  flipOrder = false,
   existingDraw = [],
   preserveExistingHard = false,
   forcedSessions = {},
   faceOverrides = {},
+  // Outdoor mode: the distance of every target, per session, chosen by
+  // createOutdoorLayoutModel. Without it the model chooses the layout too.
+  outdoorLayout = null,
 }) {
   // Face overrides (from "Swap target face type") replace the roster face
   // for the face rules but, as in app.py, not for the qualifying rule.
+  const outdoor = mode === "Outdoor";
+  // Outdoor faces follow the distance: never Vegas, and no face overrides.
+  if (outdoor) {
+    vegasMode = false;
+    faceOverrides = {};
+  }
   archers = withSolveFaces(archers, faceOverrides, vegasMode);
   const archerCount = archers.length;
   const sessionCount = targets.length;
@@ -181,7 +378,7 @@ export function createTargetScheduleModel({
   }
 
   const colleges = [...new Set(archers.map((archer) => archer.College.toUpperCase()))].sort();
-  if (colleges.length < 2) {
+  if (colleges.length < 2 && !outdoor) {
     throw new Error("Every target needs archers from at least two colleges; add a second college to the roster.");
   }
 
@@ -198,10 +395,10 @@ export function createTargetScheduleModel({
       throw new Error(`${wanted} archers requested session ${session + 1}, but it has only ${capacities[session]} places.`);
     }
   }
-  const tooMany = tooManyTargetsProblem(archerCount, targets);
+  const tooMany = tooManyTargetsProblem(archerCount, targets, mode);
   if (tooMany) throw new Error(tooMany);
   const threeS = archers.filter((archer) => archer._solveFace === "3s").length;
-  if (!vegasMode && totalCapacity === archerCount && threeS % 2 === 1) {
+  if (!vegasMode && !outdoor && totalCapacity === archerCount && threeS % 2 === 1) {
     throw new Error(fullCapacityParityMessage(archerCount, threeS));
   }
   if (campanile && !archers.some(isSpecial)) {
@@ -218,16 +415,19 @@ export function createTargetScheduleModel({
   };
   const assignmentVars = new Map();
   const tripletVariables = [];
+  const singleCollegeVariables = [];
   const clusterVariables = [];
   const previous = previousTargets(existingDraw, archers);
   const buckets = sortedBuckets(archers);
   const bucketRank = new Map(buckets.map((bucket, rank) => [bucket, rank]));
   const collegeDefaults = archers.map((archer) => defaultSession(archer, config));
   const maxTargets = Math.max(...targets);
+  const distances = outdoor ? outdoorOrder(archers.map((archer) => archer._code), flipOrder) : [];
 
   // Upper bounds of every secondary objective term, used to make one more
   // preserved allocation outweigh all of them, as app.py does.
   let tripletBound = 0;
+  let singleCollegeBound = 0;
   let clusterBound = 0;
   let preferenceBound = 0;
   let orderBound = 0;
@@ -252,6 +452,7 @@ export function createTargetScheduleModel({
       if (!sessionEligible(archers[archer], sessionNumber, config)) continue;
       for (let target = 0; target < targets[session]; target += 1) {
         if (fixed && (fixed.session !== session || fixed.target !== target)) continue;
+        if (outdoorLayout && outdoorLayout[session][target] !== outdoorBucket(archers[archer]._code)) continue;
         const variable = `t_${archer}_${session}_${target}`;
         let score = wantedSession === sessionNumber ? COLLEGE_DEFAULT_SCORE : 0;
         if (clustering) score += orderWeightPerTarget * (targets[session] - target);
@@ -311,9 +512,24 @@ export function createTargetScheduleModel({
       }
       // At most one college can reach three archers on a target.
       if (capacity >= 3) tripletBound += CLUB_TRIPLET_PENALTY;
-      addRow(`college_count_${key}`, { min: 2 }, presence.map((variable) => [variable, 1]));
+      if (outdoor) {
+        // Soft rule: every target is used (hard) and prefers two colleges.
+        addRow(`occupied_${key}`, { min: 1 }, memberTerms(() => true));
+        const single = `single_college_${key}`;
+        addVariable(model, single, -SINGLE_COLLEGE_PENALTY);
+        singleCollegeVariables.push(single);
+        singleCollegeBound += SINGLE_COLLEGE_PENALTY;
+        addRow(`college_count_${key}`, { min: 2 }, [...presence.map((variable) => [variable, 1]), [single, 1]]);
 
-      if (!vegasMode) {
+        // Hard rule: one distance bucket per target, and buckets in
+        // distance order along the line (ties allowed). A given layout
+        // already enforces this through the assignment variables.
+        if (!outdoorLayout) addDistanceRows(model, distances, session, target, capacity, memberTerms, addRow);
+      } else {
+        addRow(`college_count_${key}`, { min: 2 }, presence.map((variable) => [variable, 1]));
+      }
+
+      if (!vegasMode && !outdoor) {
         const faceKeys = details[session] === "Single" ? ["A"] : ["A", "B"];
         const face3 = [];
         const face40 = [];
@@ -366,7 +582,7 @@ export function createTargetScheduleModel({
     if (variable) preservedVariables.push(variable);
   }
   const lowerTierBound = preferenceBound + CLUSTER_THRESHOLD_SCALE * clusterBound + orderBound;
-  const preservationWeight = tripletBound + lowerTierBound + 1;
+  const preservationWeight = singleCollegeBound + tripletBound + lowerTierBound + 1;
   if (!preserveExistingHard) {
     for (const variable of preservedVariables) model.variables[variable].score += preservationWeight;
   }
@@ -378,6 +594,7 @@ export function createTargetScheduleModel({
     preservedVariables,
     preservationWeight,
     tripletVariables,
+    singleCollegeVariables,
     clusterVariables,
     // True when one triplet outweighs every college-default and clustering
     // score combined, so the objective can be solved tier by tier.
@@ -386,8 +603,13 @@ export function createTargetScheduleModel({
 }
 
 export function drawFromTargetSolution({
-  solution, assignmentVars, archers, details, vegasMode, existingDraw = [], faceOverrides = {},
+  solution, assignmentVars, archers, details, vegasMode, existingDraw = [], faceOverrides = {}, mode = "",
 }) {
+  const outdoor = mode === "Outdoor";
+  if (outdoor) {
+    vegasMode = false;
+    faceOverrides = {};
+  }
   archers = withSolveFaces(archers, faceOverrides, vegasMode);
   const targets = new Map();
   for (const [key, variable] of Object.entries(assignmentVars)) {
@@ -425,7 +647,7 @@ export function drawFromTargetSolution({
       }
     };
 
-    if (vegasMode || details[session] === "Single") {
+    if (vegasMode || outdoor || details[session] === "Single") {
       assign(members, positionFor(details[session]));
     } else {
       const threeS = members.filter((item) => item.archer._solveFace === "3s");
@@ -439,7 +661,8 @@ export function drawFromTargetSolution({
     }
 
     for (const { archerIndex, archer } of members) {
-      const face = vegasMode && archer._solveFace === "3s" ? "Vegas" : archer._solveFace;
+      const face = outdoor ? outdoorFace(archer._code)
+        : vegasMode && archer._solveFace === "3s" ? "Vegas" : archer._solveFace;
       draw.push(makeDrawRow(archer, session + 1, target + 1, positionByArcher.get(archerIndex), face));
     }
   }
@@ -516,6 +739,9 @@ export function validateDraw(draw, archers, details, vegasMode, options = {}) {
     const colleges = new Set(rows.map((row) => row.College));
     if (options.requireCollegeMix !== false && colleges.size < 2) {
       throw new Error(`Target ${key.replace("|", ".")} has fewer than two colleges.`);
+    }
+    if (options.outdoor && new Set(rows.map((row) => outdoorBucket(row["Category Code"]))).size > 1) {
+      throw new Error(`Target ${key.replace("|", ".")} mixes outdoor distances.`);
     }
     const vegasCount = rows.filter((row) => row["Target Face"] === "Vegas").length;
     if (vegasMode && vegasCount > 4) throw new Error(`Target ${key.replace("|", ".")} has more than four Vegas archers.`);

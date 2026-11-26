@@ -12,6 +12,7 @@ import {
   sortDraw,
   targetFace,
 } from "./roster.js";
+import { outdoorBucket, outdoorFace } from "./scheduler.js";
 
 const positionsFor = (detail) => (detail === "Single" ? ["A", "B"] : ["A", "B", "C", "D"]);
 
@@ -105,7 +106,7 @@ export function swapDestinations(draw, member, lastTargets, lastDetails) {
 
 // "Swap with specific archer": exchange with an archer, or move into an
 // empty position. Does not call the solver.
-export function swapWithDestination(draw, member, destination) {
+export function swapWithDestination(draw, member, destination, { outdoor = false } = {}) {
   const sources = draw.filter((row) => String(row["Membership Number"]) === member);
   if (sources.length !== 1) {
     throw new Error("The selected membership number is duplicated. Allocation-specific identity is required.");
@@ -126,6 +127,14 @@ export function swapWithDestination(draw, member, destination) {
   place(updated[sourceIndex], destination);
   if (incompatibleFaces(updated).has(`${destination.session}|${destination.target}`)) {
     throw new Error("This move creates an incompatible target-face combination.");
+  }
+  if (outdoor) {
+    const rowsAt = (session, target) => updated.filter((row) => Number(row.Session) === Number(session)
+      && Number(row.Target) === Number(target));
+    if (!oneDistance(rowsAt(destination.session, destination.target))
+      || !oneDistance(rowsAt(source.Session, source.Target))) {
+      throw new Error("This move puts archers shooting different distances on one target.");
+    }
   }
   return {
     draw: sortDraw(updated),
@@ -309,10 +318,16 @@ function validTargetFaces(rows) {
 
 const PAIRED = { A: "C", C: "A", B: "D", D: "B" };
 
+// Outdoor mode: true when the rows shoot a single distance.
+const oneDistance = (rows) => new Set(rows.map((row) => outdoorBucket(row["Category Code"]))).size <= 1;
+
 // "Duplicate archer into another session": the copy becomes a Guest with a
 // new membership ID, placed in a vacancy compatible with its face. If none
 // exists, one archer may move to free a compatible pair.
-export function duplicateArcher({ draw, roster, sourceIndex, destination, lastTargets, lastDetails, vegasMode }) {
+export function duplicateArcher({
+  draw, roster, sourceIndex, destination, lastTargets, lastDetails, vegasMode, outdoor = false,
+}) {
+
   const current = draw.map((row) => ({ ...row }));
   const sourceRow = draw[sourceIndex];
   const sourceMatches = current.filter((row) => row.Session === sourceRow.Session
@@ -343,6 +358,9 @@ export function duplicateArcher({ draw, roster, sourceIndex, destination, lastTa
   const rowsAt = (rows, target) => rows.filter(({ row }) => Number(row.Target) === target).map(({ row }) => row);
   const occupied = (rows, target, position) => rows.some(({ row }) =>
     Number(row.Target) === target && clean(row.Position).toUpperCase() === position);
+  // In Outdoor mode the copy, a Guest, may only join a target at its distance.
+  const bow = clean(source["Bow Type"]);
+  const duplicateCode = bow ? `${bow[0].toUpperCase()}G` : "G";
   const compatibleVacancy = (rows, target, position, face) => {
     if (occupied(rows, target, position)) return false;
     const partners = rowsAt(rows, target).filter((row) => clean(row.Position).toUpperCase() === PAIRED[position]);
@@ -358,19 +376,28 @@ export function duplicateArcher({ draw, roster, sourceIndex, destination, lastTa
   if (!["3s", "40", "vegas"].includes(requiredFace)) requiredFace = targetFace({ ...source, _name: source.Archer });
   if (!vegasMode && requiredFace === "vegas") requiredFace = "3s";
   if (vegasMode && requiredFace === "3s") requiredFace = "vegas";
+  // Outdoor faces follow the copy's distance, and any free position at that
+  // distance will do.
+  if (outdoor) requiredFace = outdoorFace(duplicateCode);
+  const vacant = outdoor
+    ? (rows, target, position) => !occupied(rows, target, position)
+      && oneDistance([...rowsAt(rows, target), { "Category Code": duplicateCode }])
+    : vegasMode
+      ? (rows, target, position) => !occupied(rows, target, position)
+      : (rows, target, position) => compatibleVacancy(rows, target, position, requiredFace);
 
   let chosen = null;
   const rows = destinationRows();
   for (let target = 1; target <= targetLimit && !chosen; target += 1) {
     for (const position of positions) {
-      if (vegasMode ? !occupied(rows, target, position) : compatibleVacancy(rows, target, position, requiredFace)) {
+      if (vacant(rows, target, position)) {
         chosen = { target, position };
         break;
       }
     }
   }
 
-  if (!chosen && !vegasMode) {
+  if (!chosen && !vegasMode && !outdoor) {
     search: for (let target = 1; target <= targetLimit; target += 1) {
       for (const position of positions) {
         const sessionRows = destinationRows();
@@ -401,6 +428,10 @@ export function duplicateArcher({ draw, roster, sourceIndex, destination, lastTa
     }
   }
 
+  if (!chosen && outdoor) {
+    throw new Error(`Session ${destination} has no vacant position on a ${outdoorBucket(duplicateCode)} target. `
+      + "Increase capacity or adjust the draw.");
+  }
   if (!chosen) {
     throw new Error(`Session ${destination} has no vacant position compatible with face type ${pyRepr(requiredFace)}. `
       + "No valid single-archer rearrangement was found. Increase capacity or adjust the draw.");
@@ -423,7 +454,6 @@ export function duplicateArcher({ draw, roster, sourceIndex, destination, lastTa
     { ...rosterRecord(rosterMatches[0]), "Membership Number": duplicateMember, Category: "guest" },
   ];
 
-  const bow = clean(source["Bow Type"]);
   const duplicate = {
     ...source,
     Session: destination,
@@ -433,7 +463,7 @@ export function duplicateArcher({ draw, roster, sourceIndex, destination, lastTa
     "Membership Number": duplicateMember,
     "Target Face": requiredFace === "vegas" ? "Vegas" : requiredFace,
     Category: "guest",
-    "Category Code": bow ? `${bow[0].toUpperCase()}G` : "G",
+    "Category Code": duplicateCode,
     "Head-to-Head Eligible": false,
   };
   // As in app.py, record the source's session on its own draw rows.

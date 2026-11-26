@@ -124,6 +124,40 @@ test("swapping with an empty position and with another archer", async () => {
   assert.equal(slot(exchanged.draw.find((row) => row["Membership Number"] === otherMember)), slot(aBefore));
 });
 
+test("outdoor manual moves keep one distance per target", () => {
+  const draw = [
+    { Session: 1, Target: 1, Position: "A", "Membership Number": "X", Archer: "X", "Target Face": "40", "Category Code": "RBO" },
+    { Session: 1, Target: 1, Position: "B", "Membership Number": "Z", Archer: "Z", "Target Face": "40", "Category Code": "BAO" },
+    { Session: 1, Target: 2, Position: "A", "Membership Number": "Y", Archer: "Y", "Target Face": "40", "Category Code": "RIO" },
+  ];
+  const into = { session: 1, target: 1, position: "C" };
+  assert.throws(() => swapWithDestination(draw, "Y", into, { outdoor: true }), /different distances/);
+  // Allowed outside Outdoor mode, and when both targets stay single-distance.
+  assert.ok(swapWithDestination(draw, "Y", into));
+  assert.ok(swapWithDestination(draw, "X", { session: 1, target: 1, position: "C" }, { outdoor: true }));
+});
+
+test("an outdoor duplicate joins a target at its distance", () => {
+  const roster = [
+    record("RB", { category: "beginner", college: "QUB" }),
+    record("RA", { college: "UCC" }),
+    record("BA", { bow: "barebow", college: "UCD" }),
+  ];
+  // A recurve copy is an RG Guest, which shoots 70m with the RA archer.
+  const draw = [
+    { Session: 1, Target: 1, Position: "A", "Membership Number": "RB", Archer: "RB", "Bow Type": "recurve", College: "QUB", "Target Face": "40", "Category Code": "RBO" },
+    { Session: 2, Target: 1, Position: "A", "Membership Number": "BA", Archer: "BA", "Bow Type": "barebow", College: "UCD", "Target Face": "40", "Category Code": "BAO" },
+    { Session: 2, Target: 2, Position: "A", "Membership Number": "RA", Archer: "RA", "Bow Type": "recurve", College: "UCC", "Target Face": "40", "Category Code": "RAO" },
+  ];
+  const result = duplicateArcher({
+    draw, roster, sourceIndex: 0, destination: 2, lastTargets: [2, 2], lastDetails: ["Double", "Double"],
+    vegasMode: true, outdoor: true,
+  });
+  const copy = result.draw.find((row) => row["Membership Number"] === "RB-DUP1");
+  assert.equal(copy.Target, 2);
+  assert.equal(copy["Target Face"], "122");
+});
+
 test("an incompatible manual swap is rejected", () => {
   const draw = [
     { Session: 1, Target: 1, Position: "A", "Membership Number": "X", Archer: "X", "Target Face": "3s" },
