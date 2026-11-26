@@ -111,8 +111,11 @@ export const CLUSTER_THRESHOLD_SCALE = 1000;
 // bucket leaves no other choice. The tiered solve ranks it above triplets.
 export const SINGLE_COLLEGE_PENALTY = 100_000_000;
 // Outdoor mode only: reward per empty target, so the draw uses as few
-// targets as it can. It outranks college defaults but not triplets.
-export const EMPTY_TARGET_SCORE = 100_000;
+// targets as it can. All empty targets together score less than one
+// college default, so defaults always outrank target minimisation.
+export const emptyTargetScore = (targets) => Math.max(
+  1, Math.floor((COLLEGE_DEFAULT_SCORE - 1) / targets.reduce((sum, count) => sum + Number(count), 0)),
+);
 // The pseudo-distance of an unused Outdoor target; always last in order.
 const EMPTY = "";
 const CLUSTER_THRESHOLDS = [[2, 1], [3, 2], [4, 3]];
@@ -220,8 +223,8 @@ function addDistanceRows(model, distances, session, target, capacity, memberTerm
 // Outdoor mode, first stage: chooses each archer's session and the distance
 // of every target. Placing archers on targets is then a far smaller model.
 // The weights approximate the target model's tiers: preserved allocations,
-// then single-college targets, then same-college triplets, then fewer
-// targets, then college defaults. Spare targets are left empty at the end.
+// then single-college targets, then same-college triplets, then college
+// defaults, then fewer targets. Spare targets are left empty at the end.
 export function createOutdoorLayoutModel({
   archers,
   targets,
@@ -243,6 +246,9 @@ export function createOutdoorLayoutModel({
   const collegeIndex = new Map([...new Set(colleges)].sort().map((college, index) => [college, index]));
   const previous = previousTargets(existingDraw, archers);
   const sessionVars = archers.map(() => new Map());
+  // An empty target scores 1; every other weight is scaled so that one
+  // college default outweighs all empty targets together.
+  const scale = targets.reduce((sum, count) => sum + Number(count), 0) + 1;
 
   for (let archer = 0; archer < archers.length; archer += 1) {
     const explicit = parseSessionPreferences(archers[archer]["Session Preference"]);
@@ -257,7 +263,7 @@ export function createOutdoorLayoutModel({
       if (!sessionEligible(archers[archer], sessionNumber, config)) continue;
       if (fixed && fixed.session !== session) continue;
       const variable = `z_${archer}_${session}`;
-      addVariable(model, variable, wantedSession === sessionNumber ? 1 : 0);
+      addVariable(model, variable, wantedSession === sessionNumber ? scale : 0);
       sessionVars[archer].set(session, variable);
       terms.push([variable, 1]);
     }
@@ -271,7 +277,7 @@ export function createOutdoorLayoutModel({
     for (let target = 0; target < targets[session]; target += 1) {
       const ranked = addDistanceRows(model, [...distances, EMPTY], session, target, capacity, null, addRow);
       // Prefer fewer targets: reward each one left empty.
-      model.variables[ranked[distances.length][0]].score = 10;
+      model.variables[ranked[distances.length][0]].score = 1;
       perTarget.push(ranked);
     }
     counts.push(distances.map((_, rank) => perTarget.map((ranked) => [ranked[rank][0], 1])));
@@ -296,7 +302,7 @@ export function createOutdoorLayoutModel({
         const tag = `${key}_${collegeIndex.get(college)}`;
         // Every target needs one archer from another college...
         const single = `layout_single_${tag}`;
-        addVariable(model, single, -10_000, true);
+        addVariable(model, single, -10_000 * scale, true);
         addRow(`layout_mix_${tag}`, { min: 0 }, [
           ...memberTerms((archer) => !own(archer)),
           ...targetsHere.map(([variable]) => [variable, -1]),
@@ -305,7 +311,7 @@ export function createOutdoorLayoutModel({
         // ...and holds at most two from this one.
         if (capacity >= 3) {
           const triplet = `layout_triplet_${tag}`;
-          addVariable(model, triplet, -100, true);
+          addVariable(model, triplet, -100 * scale, true);
           addRow(`layout_triplet_${tag}`, { max: 0 }, [
             ...memberTerms(own),
             ...targetsHere.map(([variable]) => [variable, -2]),
@@ -330,7 +336,7 @@ export function createOutdoorLayoutModel({
     }
     if (!sessionVariable) continue;
     const kept = `kept_${archer}`;
-    addVariable(model, kept, 1_000_000);
+    addVariable(model, kept, 1_000_000 * scale);
     addRow(`kept_session_${archer}`, { max: 0 }, [[kept, 1], [sessionVariable, -1]]);
     addRow(`kept_distance_${archer}`, { max: 0 }, [[kept, 1], [distanceVariable, -1]]);
   }
@@ -433,6 +439,7 @@ export function createTargetScheduleModel({
   let tripletBound = 0;
   let singleCollegeBound = 0;
   let emptyBound = 0;
+  const emptyScore = emptyTargetScore(targets);
   let clusterBound = 0;
   let preferenceBound = 0;
   let orderBound = 0;
@@ -526,8 +533,8 @@ export function createTargetScheduleModel({
         if (!outdoorLayout) {
           const ranked = addDistanceRows(model, [...distances, EMPTY], session, target, capacity, memberTerms, addRow);
           const variable = ranked[distances.length][0];
-          model.variables[variable].score = EMPTY_TARGET_SCORE;
-          emptyBound += EMPTY_TARGET_SCORE;
+          model.variables[variable].score = emptyScore;
+          emptyBound += emptyScore;
           empty = [[variable, 1]];
         }
         if (!outdoorLayout || outdoorLayout[session][target]) {

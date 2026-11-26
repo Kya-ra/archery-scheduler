@@ -1019,7 +1019,7 @@ def outdoor_layout(
     Placing archers on targets with this layout fixed is far faster than
     solving both at once. Weights approximate solve_schedule's tiers:
     kept allocations, then single-club targets, then same-club triplets,
-    then fewer targets, then college defaults. Returns one list of
+    then college defaults, then fewer targets. Returns one list of
     distances per session (None for an unused target), or None when no
     layout is found.
     """
@@ -1029,6 +1029,9 @@ def outdoor_layout(
     ns = len(targets)
     model = cp_model.CpModel()
     objective = []
+    # An empty target scores 1; every other weight is scaled so that one
+    # college default outweighs all empty targets together.
+    scale = sum(targets) + 1
 
     z = {}
     for a, row in df.iterrows():
@@ -1048,7 +1051,7 @@ def outdoor_layout(
             z[(a, s)] = model.NewBoolVar(f"z_{a}_{s}")
             choices.append(z[(a, s)])
             if wanted == s + 1:
-                objective.append(z[(a, s)])
+                objective.append(scale * z[(a, s)])
         model.AddExactlyOne(choices)
 
     # The last rank marks an unused target; spare targets go at the end.
@@ -1061,7 +1064,7 @@ def outdoor_layout(
                 y[(s, t, rank)] = model.NewBoolVar(f"y_{s}_{t}_{rank}")
             model.AddExactlyOne(y[(s, t, rank)] for rank in ranks)
             # Prefer fewer targets.
-            objective.append(10 * y[(s, t, len(distances))])
+            objective.append(y[(s, t, len(distances))])
             if t > 0:
                 model.Add(
                     sum(r * y[(s, t - 1, r)] for r in ranks)
@@ -1090,12 +1093,12 @@ def outdoor_layout(
                 # Every target needs one archer from another club...
                 single = model.NewIntVar(0, targets[s], f"single_{s}_{rank}_{club}")
                 model.Add(sum(others) + single >= used)
-                objective.append(-10_000 * single)
+                objective.append(-10_000 * scale * single)
                 # ...and holds at most two from this one.
                 if capacity >= 3:
                     triplet = model.NewIntVar(0, len(own), f"trip_{s}_{rank}_{club}")
                     model.Add(sum(own) <= 2 * used + triplet)
-                    objective.append(-100 * triplet)
+                    objective.append(-100 * scale * triplet)
 
     # Kept allocations: same session and a target of the same distance.
     if existing_draw is not None and not existing_draw.empty:
@@ -1117,7 +1120,7 @@ def outdoor_layout(
             kept = model.NewBoolVar(f"kept_{a}")
             model.Add(kept <= z[(a, s)])
             model.Add(kept <= y[(s, t, rank)])
-            objective.append(1_000_000 * kept)
+            objective.append(1_000_000 * scale * kept)
 
     model.Maximize(sum(objective))
     solver = cp_model.CpSolver()
@@ -1632,9 +1635,9 @@ def solve_schedule(
     # Hard session preferences are already enforced above.
     # Face compatibility is also enforced by the model constraints.
     # Therefore preservation can only choose among otherwise valid draws.
-    # Outdoor: each empty target scores more than one college default, so
-    # the draw uses as few targets as it can.
-    empty_target_weight = 100_000
+    # Outdoor: reward empty targets so the draw uses as few as it can, but
+    # all of them together score less than one college default (10_000).
+    empty_target_weight = max(1, 9_999 // max(1, sum(targets)))
     lower_score_bound = (
         10_000_000 * len(club_penalties)
         + empty_target_weight * len(empty_targets)

@@ -234,6 +234,23 @@ test("outdoor mode leaves spare targets empty at the end", async () => {
   assert.deepEqual(used, [1, 2, 3, 4]);
 });
 
+test("outdoor college defaults outrank using fewer targets", async () => {
+  // Four 70m archers fit one target, but QUB defaults to session 2 and
+  // UCC to session 1, so two targets are used.
+  const archers = [
+    archer("Q1", { college: "QUB" }), archer("Q2", { college: "UL" }),
+    archer("U1", { college: "UCC" }), archer("U2", { college: "UG" }),
+  ];
+  const draw = await solve(archers, {
+    targets: [2, 2],
+    details: ["Double", "Double"],
+    mode: "Outdoor",
+    config: { default_session_by_college: { QUB: 2, UCC: 1 } },
+  });
+  assert.equal(draw.find((row) => row.College === "QUB").Session, 2);
+  assert.equal(draw.find((row) => row.College === "UCC").Session, 1);
+});
+
 test("outdoor flip order puts the longest distance first", async () => {
   const draw = await solve(outdoorRoster(), { targets: [4], mode: "Outdoor", flipOrder: true });
   const distances = distancesByTarget(draw);
